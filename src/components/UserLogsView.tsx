@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useState } from 'react';
-import { Download, Search, Trash2, X } from 'lucide-react';
+import { Check, Download, RotateCcw, Search, Trash2, UserPlus, X } from 'lucide-react';
 import type {
   DriverProfile,
   DrowsinessLogEvent,
@@ -10,12 +10,22 @@ import type {
 
 interface UserLogsViewProps {
   drivers: DriverProfile[];
+  activeDriverId: string;
   events: DrowsinessLogEvent[];
   sessions: MonitoringSession[];
   loading: boolean;
   initialSearch?: string;
+  onSelectDriver: (id: string) => void;
+  onRenameDriver: (driverId: string, name: string) => Promise<void>;
+  onCreateDriver: (payload: {
+    name: string;
+    licenseCode: string;
+    vehicleUnit: string;
+  }) => Promise<void>;
   onDeleteEvent: (id: string) => Promise<void>;
   onClearEvents: (driverId?: string) => Promise<void>;
+  onStartFreshLog: (driverId?: string) => Promise<void>;
+  onResetDeviceWithNewUser: (name: string, vehicleUnit?: string) => Promise<void>;
 }
 
 const EVENT_TYPE_LABELS: Record<EventType, string> = {
@@ -48,18 +58,43 @@ function formatSessionDuration(startIso: string, endIso: string | null): string 
 
 export function UserLogsView({
   drivers,
+  activeDriverId,
   events,
   sessions,
   loading,
   initialSearch = '',
+  onSelectDriver,
+  onRenameDriver,
+  onCreateDriver,
   onDeleteEvent,
   onClearEvents,
+  onStartFreshLog,
+  onResetDeviceWithNewUser,
 }: UserLogsViewProps) {
-  const [driverFilter, setDriverFilter] = useState<string>('all');
+  const [driverFilter, setDriverFilter] = useState<string>(activeDriverId || 'all');
   const [severityFilter, setSeverityFilter] = useState<'all' | EventSeverity>('all');
   const [searchQuery, setSearchQuery] = useState(initialSearch);
   const [inspectedEvent, setInspectedEvent] = useState<DrowsinessLogEvent | null>(null);
   const [confirmClear, setConfirmClear] = useState(false);
+
+  const activeDriver = drivers.find((d) => d.id === activeDriverId) ?? drivers[0];
+  const [nameDraft, setNameDraft] = useState(activeDriver?.name ?? '');
+  const [nameSaved, setNameSaved] = useState(false);
+
+  const [newLogOpen, setNewLogOpen] = useState(false);
+  const [newUserName, setNewUserName] = useState('');
+  const [newUserUnit, setNewUserUnit] = useState('');
+  const [freshMode, setFreshMode] = useState<'add_user' | 'reset_current' | 'reset_device'>('add_user');
+  const [statusCue, setStatusCue] = useState<string | null>(null);
+
+  useEffect(() => {
+    setDriverFilter(activeDriverId || 'all');
+  }, [activeDriverId]);
+
+  useEffect(() => {
+    setNameDraft(activeDriver?.name ?? '');
+    setNameSaved(false);
+  }, [activeDriver?.id, activeDriver?.name]);
 
   useEffect(() => {
     setSearchQuery(initialSearch);
@@ -73,6 +108,49 @@ export function UserLogsView({
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [inspectedEvent]);
+
+  const showCue = (msg: string) => {
+    setStatusCue(msg);
+    window.setTimeout(() => setStatusCue(null), 3200);
+  };
+
+  const handleRenameSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!activeDriver) return;
+    const trimmed = nameDraft.trim();
+    if (!trimmed || trimmed === activeDriver.name) return;
+    await onRenameDriver(activeDriver.id, trimmed);
+    setNameSaved(true);
+    window.setTimeout(() => setNameSaved(false), 2200);
+  };
+
+  const handleCreateFreshLogSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (freshMode === 'add_user') {
+      const trimmed = newUserName.trim();
+      if (!trimmed) return;
+      await onCreateDriver({
+        name: trimmed,
+        licenseCode: `LOCAL-${String(drivers.length + 1).padStart(2, '0')}`,
+        vehicleUnit: newUserUnit.trim() || 'This Device · Personal Cam',
+      });
+      setNewUserName('');
+      setNewUserUnit('');
+      setNewLogOpen(false);
+      showCue(`Created a completely new personal log for ${trimmed} on this device.`);
+    } else if (freshMode === 'reset_current') {
+      await onStartFreshLog(activeDriver?.id);
+      setNewLogOpen(false);
+      showCue(`Cleared all events & sessions — ${activeDriver?.name ?? 'Your'} log is now brand new.`);
+    } else {
+      const trimmed = newUserName.trim() || activeDriver?.name || 'Driver';
+      await onResetDeviceWithNewUser(trimmed, newUserUnit.trim() || undefined);
+      setNewUserName('');
+      setNewUserUnit('');
+      setNewLogOpen(false);
+      showCue(`Device logbook reset — started a completely fresh log for ${trimmed}.`);
+    }
+  };
 
   const filteredEvents = useMemo(() => {
     return events.filter((ev) => {
@@ -153,19 +231,27 @@ export function UserLogsView({
 
   return (
     <div className="space-y-5">
-      {/* Header & Liquid Glass Filter Controls */}
-      <div className="glass-panel rounded-[26px] p-5">
+      {/* Header & Personal Device Identity + Fresh Log Controls */}
+      <div className="glass-panel rounded-[26px] p-5 space-y-4">
         <div className="flex flex-wrap items-center justify-between gap-4 pb-4 border-b border-white/[0.14]">
           <div>
             <h1 className="text-lg font-display font-semibold text-white">
-              Real-Time Driver Fatigue &amp; Alert Logs
+              Personal Device Logs · {activeDriver?.name ?? 'Driver'}
             </h1>
-            <p className="text-xs text-white/75 mt-0.5">
-              Continuous live audit trail of Eye Aspect Ratio drops, yawns, head nods, and session history.
+            <p className="text-xs text-white/70 mt-0.5">
+              Stored privately on this device — rename yourself or start a completely new personal log anytime.
             </p>
           </div>
 
           <div className="flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              onClick={() => setNewLogOpen((v) => !v)}
+              className="liquid-cta inline-flex items-center gap-1.5 px-4 py-1.5 text-xs font-semibold text-white rounded-full cursor-pointer whitespace-nowrap"
+            >
+              <UserPlus className="w-3.5 h-3.5" />
+              <span>{newLogOpen ? 'Close' : 'New Personal Log'}</span>
+            </button>
             <button
               type="button"
               onClick={handleExportCsv}
@@ -192,7 +278,7 @@ export function UserLogsView({
                 className="glass-option inline-flex items-center gap-1.5 px-3.5 py-1.5 text-xs font-medium text-red-200 hover:border-red-400/50 disabled:opacity-40 rounded-full cursor-pointer whitespace-nowrap"
               >
                 <Trash2 className="w-3.5 h-3.5" />
-                <span>Clear Logs</span>
+                <span>Clear Events</span>
               </button>
             ) : (
               <div className="flex items-center gap-1.5">
@@ -218,7 +304,133 @@ export function UserLogsView({
           </div>
         </div>
 
-        <div className="pt-4 flex flex-wrap items-center gap-3">
+        {/* Inline Quick Name Editor Bar */}
+        <form
+          onSubmit={handleRenameSubmit}
+          className="flex flex-wrap items-center justify-between gap-3 glass-well rounded-2xl px-4 py-3"
+        >
+          <div className="flex flex-wrap items-center gap-2.5 flex-1 min-w-[220px]">
+            <label htmlFor="logs-rename-input" className="text-xs font-medium text-white/80 whitespace-nowrap">
+              Your Name on This Device:
+            </label>
+            <input
+              id="logs-rename-input"
+              type="text"
+              value={nameDraft}
+              onChange={(e) => setNameDraft(e.target.value)}
+              placeholder="Write your name..."
+              className="flex-1 min-w-[160px] max-w-xs bg-black/35 border border-white/20 rounded-full px-3.5 py-1.5 text-xs text-white placeholder:text-white/45 focus:outline-none focus:ring-2 focus:ring-white/65"
+            />
+            <button
+              type="submit"
+              disabled={!nameDraft.trim() || nameDraft.trim() === activeDriver?.name}
+              className="glass-option-active disabled:opacity-45 px-4 py-1.5 rounded-full text-xs font-semibold text-white cursor-pointer whitespace-nowrap"
+            >
+              Update Name
+            </button>
+            {nameSaved && (
+              <span className="inline-flex items-center gap-1 text-xs font-mono text-emerald-300">
+                <Check className="w-3.5 h-3.5" />
+                Name updated
+              </span>
+            )}
+          </div>
+          {statusCue && (
+            <span className="inline-flex items-center gap-1.5 text-xs font-mono text-emerald-300">
+              <Check className="w-3.5 h-3.5 shrink-0" />
+              {statusCue}
+            </span>
+          )}
+        </form>
+
+        {/* Expandable New Personal Log Panel */}
+        {newLogOpen && (
+          <form
+            onSubmit={handleCreateFreshLogSubmit}
+            className="glass-well rounded-2xl p-4 space-y-3.5 border border-white/25"
+          >
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <span className="text-xs font-display font-semibold text-white">
+                Start a Completely New Log on This Device
+              </span>
+              <div className="flex flex-wrap items-center gap-1 p-1 bg-black/45 rounded-full border border-white/15">
+                <button
+                  type="button"
+                  onClick={() => setFreshMode('add_user')}
+                  className={`px-3 py-1 rounded-full text-[11px] font-medium cursor-pointer whitespace-nowrap ${
+                    freshMode === 'add_user' ? 'glass-option-active text-white' : 'text-white/65 hover:text-white'
+                  }`}
+                >
+                  New User + Blank Log
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setFreshMode('reset_current')}
+                  className={`px-3 py-1 rounded-full text-[11px] font-medium cursor-pointer whitespace-nowrap ${
+                    freshMode === 'reset_current' ? 'glass-option-active text-white' : 'text-white/65 hover:text-white'
+                  }`}
+                >
+                  Reset My Log
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setFreshMode('reset_device')}
+                  className={`px-3 py-1 rounded-full text-[11px] font-medium cursor-pointer whitespace-nowrap ${
+                    freshMode === 'reset_device' ? 'glass-option-active text-white' : 'text-white/65 hover:text-white'
+                  }`}
+                >
+                  Fresh Device Reset
+                </button>
+              </div>
+            </div>
+
+            {freshMode === 'reset_current' ? (
+              <div className="flex flex-wrap items-center justify-between gap-3">
+                <p className="text-xs text-white/75">
+                  Clears all recorded fatigue events and monitoring sessions for{' '}
+                  <strong className="text-white">{activeDriver?.name ?? 'this profile'}</strong> so you start from 0 entries.
+                </p>
+                <button
+                  type="submit"
+                  className="liquid-cta-danger inline-flex items-center gap-1.5 px-4 py-2 rounded-full text-xs font-semibold text-white cursor-pointer whitespace-nowrap"
+                >
+                  <RotateCcw className="w-3.5 h-3.5" />
+                  <span>Wipe &amp; Start Fresh Log</span>
+                </button>
+              </div>
+            ) : (
+              <div className="flex flex-wrap items-center gap-2.5">
+                <input
+                  type="text"
+                  required={freshMode === 'add_user'}
+                  value={newUserName}
+                  onChange={(e) => setNewUserName(e.target.value)}
+                  placeholder={
+                    freshMode === 'add_user'
+                      ? 'Enter new user name...'
+                      : `Your name (default: ${activeDriver?.name ?? 'Driver'})`
+                  }
+                  className="flex-1 min-w-[180px] bg-black/40 border border-white/20 rounded-full px-3.5 py-2 text-xs text-white placeholder:text-white/45 focus:outline-none focus:ring-2 focus:ring-white/65"
+                />
+                <input
+                  type="text"
+                  value={newUserUnit}
+                  onChange={(e) => setNewUserUnit(e.target.value)}
+                  placeholder="Vehicle / Device label (optional)"
+                  className="flex-1 min-w-[180px] bg-black/40 border border-white/20 rounded-full px-3.5 py-2 text-xs text-white placeholder:text-white/45 focus:outline-none focus:ring-2 focus:ring-white/65"
+                />
+                <button
+                  type="submit"
+                  className="liquid-cta px-5 py-2 rounded-full text-xs font-semibold text-white cursor-pointer whitespace-nowrap"
+                >
+                  {freshMode === 'add_user' ? 'Create Blank Log' : 'Reset Device & Start New'}
+                </button>
+              </div>
+            )}
+          </form>
+        )}
+
+        <div className="flex flex-wrap items-center gap-3">
           <div className="relative flex-1 min-w-[220px]">
             <Search className="w-4 h-4 text-white/55 absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none" />
             <input
@@ -231,19 +443,25 @@ export function UserLogsView({
           </div>
 
           <select
-            aria-label="Filter by driver"
+            aria-label="Filter by local profile"
             value={driverFilter}
-            onChange={(e) => setDriverFilter(e.target.value)}
+            onChange={(e) => {
+              const val = e.target.value;
+              setDriverFilter(val);
+              if (val !== 'all') onSelectDriver(val);
+            }}
             className="glass-well rounded-full px-4 py-2 text-xs text-white focus:outline-none focus:ring-2 focus:ring-white/65"
           >
-            <option value="all" className="bg-[#09090b] text-white">
-              All Drivers ({drivers.length})
-            </option>
             {drivers.map((d) => (
               <option key={d.id} value={d.id} className="bg-[#09090b] text-white">
-                {d.name}
+                {d.name}&apos;s Log{d.id === activeDriverId ? ' (Active)' : ''}
               </option>
             ))}
+            {drivers.length > 1 && (
+              <option value="all" className="bg-[#09090b] text-white">
+                All Device Profiles ({drivers.length})
+              </option>
+            )}
           </select>
 
           <div className="flex items-center gap-1 p-1 glass-well rounded-full">

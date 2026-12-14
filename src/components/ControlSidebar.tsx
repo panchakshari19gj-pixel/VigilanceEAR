@@ -5,6 +5,8 @@ import {
   Cpu,
   Image as ImageIcon,
   Plus,
+  RotateCcw,
+  Trash2,
   Upload,
   Volume2,
   VolumeX,
@@ -28,6 +30,8 @@ interface ControlSidebarProps {
     licenseCode: string;
     vehicleUnit: string;
   }) => Promise<void>;
+  onDeleteDriver?: (driverId: string) => Promise<void>;
+  onStartFreshLog?: (driverId?: string) => Promise<void>;
   sourceMode: InputSourceMode;
   onSourceModeChange: (mode: InputSourceMode) => void;
   activeSampleId: string;
@@ -63,6 +67,8 @@ export function ControlSidebar({
   onSelectDriver,
   onRenameDriver,
   onCreateDriver,
+  onDeleteDriver,
+  onStartFreshLog,
   sourceMode,
   onSourceModeChange,
   activeSampleId,
@@ -77,6 +83,8 @@ export function ControlSidebar({
   onCalibrationChange,
 }: ControlSidebarProps) {
   const [addingDriver, setAddingDriver] = useState(false);
+  const [confirmFreshLog, setConfirmFreshLog] = useState(false);
+  const [freshLogCue, setFreshLogCue] = useState(false);
   const [newName, setNewName] = useState('');
   const [newLicense, setNewLicense] = useState('');
   const [newUnit, setNewUnit] = useState('');
@@ -434,20 +442,23 @@ export function ControlSidebar({
         </div>
       </section>
 
-      {/* Liquid Glass Block 3: Active Driver Profile with Inline Editable Driver Name */}
+      {/* Liquid Glass Block 3: Personal Device Profile & Fresh Log Controls */}
       <section className="glass-panel rounded-[26px] p-5 flex flex-col justify-between gap-4 md:col-span-2 xl:col-span-1">
         <div className="space-y-3">
           <div className="flex items-center justify-between gap-2">
             <h2 className="text-sm font-display font-semibold text-white">
-              Active Driver Profile
+              Your Device Profile
             </h2>
             <button
               type="button"
-              onClick={() => setAddingDriver((v) => !v)}
+              onClick={() => {
+                setAddingDriver((v) => !v);
+                setConfirmFreshLog(false);
+              }}
               className="glass-option inline-flex items-center gap-1 px-3 py-1 rounded-full text-[11px] font-medium text-white cursor-pointer whitespace-nowrap"
             >
               <Plus className="w-3 h-3" />
-              {addingDriver ? 'Close' : 'Add Driver'}
+              {addingDriver ? 'Close' : 'New User & Log'}
             </button>
           </div>
 
@@ -461,7 +472,7 @@ export function ControlSidebar({
           >
             <div className="flex items-center justify-between text-[11px]">
               <label htmlFor="inline-driver-name" className="text-white/80 font-medium">
-                Driver Name (Write Your Name)
+                Your Name (Saved on This Device)
               </label>
               {nameSavedCue && (
                 <span className="inline-flex items-center gap-1 font-mono text-emerald-300">
@@ -477,7 +488,7 @@ export function ControlSidebar({
                 value={inlineName}
                 onChange={(e) => setInlineName(e.target.value)}
                 onBlur={() => void commitInlineName()}
-                placeholder="Type your name..."
+                placeholder="Write your name..."
                 className="flex-1 min-w-0 glass-well rounded-full px-3.5 py-2 text-xs text-white placeholder:text-white/45 focus:outline-none focus:ring-2 focus:ring-white/65"
               />
               <button
@@ -491,11 +502,24 @@ export function ControlSidebar({
             </div>
           </form>
 
-          {/* Saved Profile Switcher */}
+          {/* Saved Device Profiles Switcher & Fresh Log Reset */}
           <div>
-            <label className="text-[11px] text-white/80 block mb-1" htmlFor="driver-select">
-              Switch Saved Profile
-            </label>
+            <div className="flex items-center justify-between mb-1">
+              <label className="text-[11px] text-white/80" htmlFor="driver-select">
+                Local Profiles on This Device ({drivers.length})
+              </label>
+              {drivers.length > 1 && activeDriver && onDeleteDriver && (
+                <button
+                  type="button"
+                  onClick={() => void onDeleteDriver(activeDriver.id)}
+                  title="Remove active profile and its local logs"
+                  className="inline-flex items-center gap-1 text-[10px] text-white/55 hover:text-rose-300 cursor-pointer"
+                >
+                  <Trash2 className="w-3 h-3" />
+                  <span>Remove</span>
+                </button>
+              )}
+            </div>
             <select
               id="driver-select"
               value={activeDriverId}
@@ -510,21 +534,66 @@ export function ControlSidebar({
             </select>
 
             {activeDriver && (
-              <div className="mt-2 flex items-center gap-2 text-[11px] text-white/75 font-mono tabular-nums">
-                <span className="truncate">{activeDriver.vehicleUnit}</span>
-                <span aria-hidden="true">·</span>
-                <span className="shrink-0 text-white/95">
-                  Base EAR {activeDriver.baselineEar.toFixed(2)}
+              <div className="mt-2 flex items-center justify-between gap-2 text-[11px] text-white/75 font-mono tabular-nums">
+                <span className="truncate">
+                  {activeDriver.vehicleUnit} · Base {activeDriver.baselineEar.toFixed(2)}
                 </span>
+                {onStartFreshLog && !confirmFreshLog && (
+                  <button
+                    type="button"
+                    onClick={() => setConfirmFreshLog(true)}
+                    className="inline-flex items-center gap-1 text-[11px] text-white/75 hover:text-white cursor-pointer shrink-0"
+                  >
+                    <RotateCcw className="w-3 h-3" />
+                    <span>Fresh Log</span>
+                  </button>
+                )}
+              </div>
+            )}
+
+            {confirmFreshLog && activeDriver && onStartFreshLog && (
+              <div className="mt-2 p-2.5 glass-well rounded-2xl flex items-center justify-between gap-2 text-[11px]">
+                <span className="text-white/85">Start a new empty log for {activeDriver.name}?</span>
+                <div className="flex items-center gap-1.5 shrink-0">
+                  <button
+                    type="button"
+                    onClick={async () => {
+                      await onStartFreshLog(activeDriver.id);
+                      setConfirmFreshLog(false);
+                      setFreshLogCue(true);
+                      window.setTimeout(() => setFreshLogCue(false), 2500);
+                    }}
+                    className="liquid-cta-danger px-2.5 py-1 rounded-full text-[11px] font-semibold text-white cursor-pointer"
+                  >
+                    Reset
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setConfirmFreshLog(false)}
+                    className="px-2 py-1 text-white/70 hover:text-white cursor-pointer"
+                  >
+                    Cancel
+                  </button>
+                </div>
+              </div>
+            )}
+
+            {freshLogCue && (
+              <div className="mt-1.5 inline-flex items-center gap-1 text-[11px] font-mono text-emerald-300">
+                <Check className="w-3 h-3" />
+                <span>Started a brand-new empty log on this device</span>
               </div>
             )}
           </div>
 
           {addingDriver && (
             <form onSubmit={handleAddSubmit} className="pt-3 border-t border-white/15 space-y-2">
+              <p className="text-[11px] text-white/70">
+                Creates a new user on this device with a completely blank log of their own.
+              </p>
               <input
                 type="text"
-                placeholder="New driver full name"
+                placeholder="New user name"
                 value={newName}
                 onChange={(e) => setNewName(e.target.value)}
                 required
@@ -533,14 +602,14 @@ export function ControlSidebar({
               <div className="grid grid-cols-2 gap-2">
                 <input
                   type="text"
-                  placeholder="License ID"
+                  placeholder="Tag / ID (optional)"
                   value={newLicense}
                   onChange={(e) => setNewLicense(e.target.value)}
                   className="w-full glass-well rounded-full px-3.5 py-1.5 text-xs text-white placeholder:text-white/50 focus:outline-none focus:ring-2 focus:ring-white/65"
                 />
                 <input
                   type="text"
-                  placeholder="Vehicle Unit"
+                  placeholder="Vehicle / Device"
                   value={newUnit}
                   onChange={(e) => setNewUnit(e.target.value)}
                   className="w-full glass-well rounded-full px-3.5 py-1.5 text-xs text-white placeholder:text-white/50 focus:outline-none focus:ring-2 focus:ring-white/65"
@@ -551,7 +620,7 @@ export function ControlSidebar({
                 disabled={creating}
                 className="liquid-cta w-full py-2 px-4 disabled:opacity-50 text-white font-semibold text-xs rounded-full cursor-pointer"
               >
-                {creating ? 'Saving...' : 'Save New Driver'}
+                {creating ? 'Creating...' : 'Create User & New Empty Log'}
               </button>
             </form>
           )}

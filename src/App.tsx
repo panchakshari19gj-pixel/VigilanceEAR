@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { AlertTriangle, Bell, Radio, Search, User } from 'lucide-react';
+import { AlertTriangle, Bell, Check, Pencil, Radio, Search, User, X } from 'lucide-react';
 import obsidianWaterBackdrop from './assets/images/obsidian_liquid_water_backdrop_1795331436634.jpg';
 import { AnalyticsView } from './components/AnalyticsView';
 import { AppSidebar } from './components/AppSidebar';
@@ -11,7 +11,7 @@ import { OpticalViewport } from './components/OpticalViewport';
 import { RadialGaugesPanel } from './components/RadialGaugesPanel';
 import { TelemetryStrip } from './components/TelemetryStrip';
 import { UserLogsView } from './components/UserLogsView';
-import { apiClient } from './services/apiClient';
+import { deviceStore } from './services/deviceStore';
 import { faceLandmarkerService } from './services/faceLandmarkerService';
 import type {
   AppTab,
@@ -27,19 +27,6 @@ import type {
   TelemetryFrame,
 } from './types/telemetry';
 import { audioAlert } from './utils/audioAlert';
-
-const DEFAULT_CALIBRATION: CalibrationConfig = {
-  earThreshold: 0.21,
-  closureDurationSec: 1.2,
-  marThreshold: 0.58,
-  yawnDurationSec: 1.4,
-  pitchThresholdDeg: 18,
-  perclosWindowSec: 60,
-  perclosAlertPct: 25,
-  alarmVolume: 0.7,
-  audioEnabled: true,
-  voiceEnabled: false,
-};
 
 const INITIAL_TELEMETRY: TelemetryFrame = {
   faceDetected: false,
@@ -80,14 +67,17 @@ const EVENT_LABELS: Record<EventType, string> = {
 
 export default function App() {
   const [activeTab, setActiveTab] = useState<AppTab>('monitor');
-  const [drivers, setDrivers] = useState<DriverProfile[]>([]);
-  const [activeDriverId, setActiveDriverId] = useState<string>('drv-01');
-  const [sessions, setSessions] = useState<MonitoringSession[]>([]);
-  const [events, setEvents] = useState<DrowsinessLogEvent[]>([]);
-  const [loadingLogs, setLoadingLogs] = useState<boolean>(true);
+  const [initialStore] = useState(() => deviceStore.load());
+  const [drivers, setDrivers] = useState<DriverProfile[]>(initialStore.drivers);
+  const [activeDriverId, setActiveDriverId] = useState<string>(initialStore.activeDriverId);
+  const [sessions, setSessions] = useState<MonitoringSession[]>(initialStore.sessions);
+  const [events, setEvents] = useState<DrowsinessLogEvent[]>(initialStore.events);
+  const [loadingLogs, setLoadingLogs] = useState<boolean>(false);
   const [globalSearch, setGlobalSearch] = useState<string>('');
+  const [editingHeaderName, setEditingHeaderName] = useState<boolean>(false);
+  const [headerNameDraft, setHeaderNameDraft] = useState<string>('');
 
-  const [calibration, setCalibration] = useState<CalibrationConfig>(DEFAULT_CALIBRATION);
+  const [calibration, setCalibration] = useState<CalibrationConfig>(initialStore.calibration);
   const [sourceMode, setSourceMode] = useState<InputSourceMode>('samples');
   const [activeSampleId, setActiveSampleId] = useState<string>('sample-alert');
   const [uploadedMedia, setUploadedMedia] = useState<{
@@ -139,35 +129,25 @@ export default function App() {
     activeSession,
   };
 
-  // Load initial persistent backend state
+  // Pre-warm MediaPipe video landmarker & sync device-local store across browser tabs
   useEffect(() => {
-    let mounted = true;
-    const bootstrap = async () => {
-      setLoadingLogs(true);
-      try {
-        const [dList, sList, eList, cal] = await Promise.all([
-          apiClient.getDrivers(),
-          apiClient.getSessions(),
-          apiClient.getEvents(),
-          apiClient.getCalibration(),
-        ]);
-        if (!mounted) return;
-        setDrivers(dList);
-        if (dList.length > 0) setActiveDriverId(dList[0].id);
-        setSessions(sList);
-        setEvents(eList);
-        setCalibration(cal);
-        // Pre-warm MediaPipe video landmarker in the background so switching to Webcam starts fast
-        window.setTimeout(() => faceLandmarkerService.prewarmVideoLandmarker(), 600);
-      } catch (err) {
-        console.error('Failed to load initial telemetry store:', err);
-      } finally {
-        if (mounted) setLoadingLogs(false);
-      }
+    setLoadingLogs(false);
+    const prewarmTimer = window.setTimeout(() => faceLandmarkerService.prewarmVideoLandmarker(), 600);
+
+    const onStorage = (e: StorageEvent) => {
+      if (e.key !== deviceStore.storageKey) return;
+      const synced = deviceStore.load();
+      setDrivers(synced.drivers);
+      setActiveDriverId(synced.activeDriverId);
+      setSessions(synced.sessions);
+      setEvents(synced.events);
+      setCalibration(synced.calibration);
     };
-    void bootstrap();
+    window.addEventListener('storage', onStorage);
+
     return () => {
-      mounted = false;
+      window.clearTimeout(prewarmTimer);
+      window.removeEventListener('storage', onStorage);
     };
   }, []);
 
@@ -192,8 +172,14 @@ export default function App() {
     setCalibration(next);
     if (calTimerRef.current) window.clearTimeout(calTimerRef.current);
     calTimerRef.current = window.setTimeout(() => {
-      void apiClient.saveCalibration(next).catch(() => {});
-    }, 300);
+      deviceStore.saveCalibration(next);
+    }, 150);
+  }, []);
+
+  const handleSelectDriver = useCallback((driverId: string) => {
+    const nextStore = deviceStore.setActiveDriverId(driverId);
+    setActiveDriverId(nextStore.activeDriverId);
+    setEditingHeaderName(false);
   }, []);
 
   const activeDriver = useMemo(
@@ -201,101 +187,98 @@ export default function App() {
     [drivers, activeDriverId]
   );
 
+  const activeDriverEvents = useMemo(
+    () => events.filter((e) => e.driverId === activeDriverId),
+    [events, activeDriverId]
+  );
+
   const handleToggleSession = useCallback(async () => {
     audioAlert.unlock();
     if (!sessionActive) {
       const driver = activeDriver ?? drivers[0];
       if (!driver) return;
-      try {
-        const created = await apiClient.startSession({
-          driverId: driver.id,
-          sourceMode,
-          earThreshold: calibration.earThreshold,
-        });
-        sessionStatsRef.current = {
-          minEar: 0.45,
-          earSum: 0,
-          earCount: 0,
-          peakPerclos: 0,
-          alertCount: 0,
-          criticalCount: 0,
-          yawnCount: 0,
-          totalBlinks: telemetry.totalBlinks,
-        };
-        setActiveSession(created);
-        setSessions((prev) => [created, ...prev]);
-        setSessionActive(true);
+      const { session: created, store: afterSession } = deviceStore.startSession({
+        driverId: driver.id,
+        sourceMode,
+        earThreshold: calibration.earThreshold,
+      });
+      sessionStatsRef.current = {
+        minEar: 0.45,
+        earSum: 0,
+        earCount: 0,
+        peakPerclos: 0,
+        alertCount: 0,
+        criticalCount: 0,
+        yawnCount: 0,
+        totalBlinks: telemetry.totalBlinks,
+      };
+      setActiveSession(created);
+      setSessions(afterSession.sessions);
+      setSessionActive(true);
 
-        const startEvent = await apiClient.createEvent({
-          sessionId: created.id,
-          driverId: driver.id,
-          driverName: driver.name,
-          vehicleUnit: driver.vehicleUnit,
-          timestamp: new Date().toISOString(),
-          type: 'session_start',
-          severity: 'info',
-          earValue: telemetry.faceDetected ? telemetry.avgEar : driver.baselineEar,
-          marValue: telemetry.mar,
-          perclos: telemetry.perclos,
-          headPitch: telemetry.headPitch,
-          durationMs: 0,
-          sourceMode,
-          acknowledged: true,
-          acknowledgedAt: new Date().toISOString(),
-          ackLatencyMs: 0,
-          notes: `Monitoring session started (${sourceMode} feed, EAR threshold ${calibration.earThreshold.toFixed(2)}).`,
-        });
-        setEvents((prev) => [startEvent, ...prev]);
-      } catch (err) {
-        console.error('Failed to start session:', err);
-      }
+      const { store: afterEvent } = deviceStore.createEvent({
+        sessionId: created.id,
+        driverId: driver.id,
+        driverName: driver.name,
+        vehicleUnit: driver.vehicleUnit,
+        timestamp: new Date().toISOString(),
+        type: 'session_start',
+        severity: 'info',
+        earValue: telemetry.faceDetected ? telemetry.avgEar : driver.baselineEar,
+        marValue: telemetry.mar,
+        perclos: telemetry.perclos,
+        headPitch: telemetry.headPitch,
+        durationMs: 0,
+        sourceMode,
+        acknowledged: true,
+        acknowledgedAt: new Date().toISOString(),
+        ackLatencyMs: 0,
+        notes: `Monitoring session started (${sourceMode} feed, EAR threshold ${calibration.earThreshold.toFixed(2)}).`,
+      });
+      setEvents(afterEvent.events);
     } else {
       if (activeSession) {
         const st = sessionStatsRef.current;
         const avgEar = st.earCount > 0 ? st.earSum / st.earCount : 0.28;
         const endedIso = new Date().toISOString();
-        try {
-          const updated = await apiClient.updateSession(activeSession.id, {
-            endedAt: endedIso,
-            totalBlinks: Math.max(0, telemetry.totalBlinks - st.totalBlinks),
-            alertCount: st.alertCount,
-            criticalCount: st.criticalCount,
-            yawnCount: st.yawnCount,
-            minEar: st.earCount > 0 ? st.minEar : 0.25,
-            avgEar,
-            peakPerclos: st.peakPerclos,
-          });
-          setSessions((prev) => prev.map((s) => (s.id === updated.id ? updated : s)));
+        const { store: afterSession } = deviceStore.updateSession(activeSession.id, {
+          endedAt: endedIso,
+          totalBlinks: Math.max(0, telemetry.totalBlinks - st.totalBlinks),
+          alertCount: st.alertCount,
+          criticalCount: st.criticalCount,
+          yawnCount: st.yawnCount,
+          minEar: st.earCount > 0 ? st.minEar : 0.25,
+          avgEar,
+          peakPerclos: st.peakPerclos,
+        });
+        setSessions(afterSession.sessions);
 
-          const driver =
-            drivers.find((d) => d.id === activeSession.driverId) ?? activeDriver ?? drivers[0];
-          if (driver) {
-            const endEvent = await apiClient.createEvent({
-              sessionId: activeSession.id,
-              driverId: driver.id,
-              driverName: driver.name,
-              vehicleUnit: driver.vehicleUnit,
-              timestamp: endedIso,
-              type: 'session_end',
-              severity: 'info',
-              earValue: telemetry.faceDetected ? telemetry.avgEar : avgEar,
-              marValue: telemetry.mar,
-              perclos: st.peakPerclos,
-              headPitch: telemetry.headPitch,
-              durationMs: Math.max(
-                0,
-                new Date(endedIso).getTime() - new Date(activeSession.startedAt).getTime()
-              ),
-              sourceMode,
-              acknowledged: true,
-              acknowledgedAt: endedIso,
-              ackLatencyMs: 0,
-              notes: `Monitoring session ended (avg EAR ${avgEar.toFixed(3)}, peak PERCLOS ${st.peakPerclos.toFixed(1)}%).`,
-            });
-            setEvents((prev) => [endEvent, ...prev]);
-          }
-        } catch (err) {
-          console.error('Failed to finalize session:', err);
+        const driver =
+          drivers.find((d) => d.id === activeSession.driverId) ?? activeDriver ?? drivers[0];
+        if (driver) {
+          const { store: afterEvent } = deviceStore.createEvent({
+            sessionId: activeSession.id,
+            driverId: driver.id,
+            driverName: driver.name,
+            vehicleUnit: driver.vehicleUnit,
+            timestamp: endedIso,
+            type: 'session_end',
+            severity: 'info',
+            earValue: telemetry.faceDetected ? telemetry.avgEar : avgEar,
+            marValue: telemetry.mar,
+            perclos: st.peakPerclos,
+            headPitch: telemetry.headPitch,
+            durationMs: Math.max(
+              0,
+              new Date(endedIso).getTime() - new Date(activeSession.startedAt).getTime()
+            ),
+            sourceMode,
+            acknowledged: true,
+            acknowledgedAt: endedIso,
+            ackLatencyMs: 0,
+            notes: `Monitoring session ended (avg EAR ${avgEar.toFixed(3)}, peak PERCLOS ${st.peakPerclos.toFixed(1)}%).`,
+          });
+          setEvents(afterEvent.events);
         }
       }
       setSessionActive(false);
@@ -316,33 +299,28 @@ export default function App() {
       const driver = dList.find((d) => d.id === dId) ?? dList[0];
       if (!driver) return null;
 
-      try {
-        const nowIso = new Date().toISOString();
-        const created = await apiClient.createEvent({
-          sessionId: ses?.id ?? 'ses-live',
-          driverId: driver.id,
-          driverName: driver.name,
-          vehicleUnit: driver.vehicleUnit,
-          timestamp: nowIso,
-          type,
-          severity,
-          earValue: frame.avgEar,
-          marValue: frame.mar,
-          perclos: frame.perclos,
-          headPitch: frame.headPitch,
-          durationMs,
-          sourceMode: src,
-          acknowledged: true,
-          acknowledgedAt: nowIso,
-          ackLatencyMs: 0,
-          notes,
-        });
-        setEvents((prev) => [created, ...prev]);
-        return created;
-      } catch (err) {
-        console.error('Failed to record event:', err);
-        return null;
-      }
+      const nowIso = new Date().toISOString();
+      const { event: created, store: nextStore } = deviceStore.createEvent({
+        sessionId: ses?.id ?? 'ses-live',
+        driverId: driver.id,
+        driverName: driver.name,
+        vehicleUnit: driver.vehicleUnit,
+        timestamp: nowIso,
+        type,
+        severity,
+        earValue: frame.avgEar,
+        marValue: frame.mar,
+        perclos: frame.perclos,
+        headPitch: frame.headPitch,
+        durationMs,
+        sourceMode: src,
+        acknowledged: true,
+        acknowledgedAt: nowIso,
+        ackLatencyMs: 0,
+        notes,
+      });
+      setEvents(nextStore.events);
+      return created;
     },
     []
   );
@@ -441,44 +419,40 @@ export default function App() {
 
   const handleCreateDriver = useCallback(
     async (payload: { name: string; licenseCode: string; vehicleUnit: string }) => {
-      try {
-        const driver = await apiClient.createDriver(payload);
-        setDrivers((prev) => [driver, ...prev]);
-        setActiveDriverId(driver.id);
-      } catch (err) {
-        console.error('Failed to create driver:', err);
-        throw err;
-      }
+      const { store: nextStore } = deviceStore.createDriver(payload);
+      setDrivers(nextStore.drivers);
+      setActiveDriverId(nextStore.activeDriverId);
+      setSessions(nextStore.sessions);
+      setEvents(nextStore.events);
     },
     []
   );
 
   const handleRenameDriver = useCallback(async (driverId: string, name: string) => {
-    try {
-      const updated = await apiClient.updateDriver(driverId, { name });
-      setDrivers((prev) => prev.map((d) => (d.id === updated.id ? updated : d)));
-      setSessions((prev) =>
-        prev.map((s) => (s.driverId === updated.id ? { ...s, driverName: updated.name } : s))
-      );
-      setEvents((prev) =>
-        prev.map((e) => (e.driverId === updated.id ? { ...e, driverName: updated.name } : e))
-      );
-      setActiveSession((prev) =>
-        prev && prev.driverId === updated.id ? { ...prev, driverName: updated.name } : prev
-      );
-    } catch (err) {
-      console.error('Failed to rename driver:', err);
-      throw err;
+    const { driver: updated, store: nextStore } = deviceStore.updateDriver(driverId, { name });
+    setDrivers(nextStore.drivers);
+    setSessions(nextStore.sessions);
+    setEvents(nextStore.events);
+    setActiveSession((prev) =>
+      prev && prev.driverId === updated.id ? { ...prev, driverName: updated.name } : prev
+    );
+  }, []);
+
+  const handleDeleteDriver = useCallback(async (driverId: string) => {
+    const nextStore = deviceStore.deleteDriver(driverId);
+    setDrivers(nextStore.drivers);
+    setActiveDriverId(nextStore.activeDriverId);
+    setSessions(nextStore.sessions);
+    setEvents(nextStore.events);
+    setActiveSession((prev) => (prev && prev.driverId === driverId ? null : prev));
+    if (stateRef.current.activeSession?.driverId === driverId) {
+      setSessionActive(false);
     }
   }, []);
 
   const handleSaveBaselineToDriver = useCallback(async (driverId: string, baselineEar: number) => {
-    try {
-      const updated = await apiClient.updateDriver(driverId, { baselineEar });
-      setDrivers((prev) => prev.map((d) => (d.id === updated.id ? updated : d)));
-    } catch (err) {
-      console.error('Failed to save driver baseline:', err);
-    }
+    const { store: nextStore } = deviceStore.updateDriver(driverId, { baselineEar });
+    setDrivers(nextStore.drivers);
   }, []);
 
   const handleAutoCalibrate = useCallback(
@@ -506,25 +480,35 @@ export default function App() {
   }, []);
 
   const handleDeleteEvent = useCallback(async (id: string) => {
-    try {
-      await apiClient.deleteEvent(id);
-      setEvents((prev) => prev.filter((e) => e.id !== id));
-    } catch (err) {
-      console.error('Failed to delete event:', err);
-    }
+    const nextStore = deviceStore.deleteEvent(id);
+    setEvents(nextStore.events);
   }, []);
 
   const handleClearEvents = useCallback(async (driverId?: string) => {
-    try {
-      await apiClient.clearEvents(driverId);
-      if (driverId && driverId !== 'all') {
-        setEvents((prev) => prev.filter((e) => e.driverId !== driverId));
-      } else {
-        setEvents([]);
-      }
-    } catch (err) {
-      console.error('Failed to clear events:', err);
+    const nextStore = deviceStore.clearEvents(driverId);
+    setEvents(nextStore.events);
+  }, []);
+
+  const handleStartFreshLog = useCallback(async (driverId?: string) => {
+    const nextStore = deviceStore.startFreshLog(driverId);
+    setEvents(nextStore.events);
+    setSessions(nextStore.sessions);
+    lastLogByTypeRef.current = {};
+    if (!driverId || driverId === 'all' || driverId === stateRef.current.activeSession?.driverId) {
+      setSessionActive(false);
+      setActiveSession(null);
     }
+  }, []);
+
+  const handleResetDeviceWithNewUser = useCallback(async (name: string, vehicleUnit?: string) => {
+    const nextStore = deviceStore.resetDeviceWithNewUser(name, vehicleUnit);
+    setDrivers(nextStore.drivers);
+    setActiveDriverId(nextStore.activeDriverId);
+    setSessions(nextStore.sessions);
+    setEvents(nextStore.events);
+    setSessionActive(false);
+    setActiveSession(null);
+    lastLogByTypeRef.current = {};
   }, []);
 
   // Build driver roster summary for bottom-left glass table (matching reference CS Leaderboard)
@@ -590,7 +574,7 @@ export default function App() {
             audioAlert.testAlarm(calibration.alarmVolume);
           }}
           liveState={telemetry.state}
-          totalEvents={events.length}
+          totalEvents={activeDriverEvents.length}
         />
       </div>
 
@@ -629,16 +613,62 @@ export default function App() {
                 />
               </form>
 
-              <button
-                type="button"
-                onClick={() => setActiveTab('calibration')}
-                className="glass-option inline-flex items-center gap-2 px-3.5 py-1.5 rounded-full text-xs font-medium text-white cursor-pointer whitespace-nowrap"
-              >
-                <span className="w-5 h-5 rounded-full ember-icon-tile flex items-center justify-center shrink-0">
-                  <User className="w-3 h-3 text-white" />
-                </span>
-                <span className="truncate max-w-[130px]">{activeDriver?.name ?? 'Driver'}</span>
-              </button>
+              {editingHeaderName ? (
+                <form
+                  onSubmit={(e) => {
+                    e.preventDefault();
+                    const trimmed = headerNameDraft.trim();
+                    if (trimmed && activeDriver) {
+                      void handleRenameDriver(activeDriver.id, trimmed);
+                    }
+                    setEditingHeaderName(false);
+                  }}
+                  className="flex items-center gap-1.5"
+                >
+                  <input
+                    type="text"
+                    value={headerNameDraft}
+                    onChange={(e) => setHeaderNameDraft(e.target.value)}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Escape') setEditingHeaderName(false);
+                    }}
+                    placeholder="Enter your name..."
+                    autoFocus
+                    className="glass-well rounded-full px-3.5 py-1.5 text-xs text-white placeholder:text-white/45 w-36 sm:w-44 focus:outline-none focus:ring-2 focus:ring-white/65"
+                  />
+                  <button
+                    type="submit"
+                    aria-label="Save name"
+                    className="glass-option-active w-7 h-7 rounded-full flex items-center justify-center text-white cursor-pointer shrink-0"
+                  >
+                    <Check className="w-3.5 h-3.5" />
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setEditingHeaderName(false)}
+                    aria-label="Cancel rename"
+                    className="glass-option w-7 h-7 rounded-full flex items-center justify-center text-white/75 hover:text-white cursor-pointer shrink-0"
+                  >
+                    <X className="w-3.5 h-3.5" />
+                  </button>
+                </form>
+              ) : (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setHeaderNameDraft(activeDriver?.name ?? '');
+                    setEditingHeaderName(true);
+                  }}
+                  title="Click to change your name on this device"
+                  className="glass-option inline-flex items-center gap-2 px-3.5 py-1.5 rounded-full text-xs font-medium text-white cursor-pointer whitespace-nowrap"
+                >
+                  <span className="w-5 h-5 rounded-full ember-icon-tile flex items-center justify-center shrink-0">
+                    <User className="w-3 h-3 text-white" />
+                  </span>
+                  <span className="truncate max-w-[130px]">{activeDriver?.name ?? 'Driver'}</span>
+                  <Pencil className="w-3 h-3 text-white/55 shrink-0" />
+                </button>
+              )}
 
               <button
                 type="button"
@@ -688,7 +718,7 @@ export default function App() {
                     telemetry={telemetry}
                     calibration={calibration}
                     activeDriver={activeDriver}
-                    recentEventCount={events.length}
+                    recentEventCount={activeDriverEvents.length}
                   />
                 </div>
               </div>
@@ -697,9 +727,11 @@ export default function App() {
               <ControlSidebar
                 drivers={drivers}
                 activeDriverId={activeDriverId}
-                onSelectDriver={setActiveDriverId}
+                onSelectDriver={handleSelectDriver}
                 onRenameDriver={handleRenameDriver}
                 onCreateDriver={handleCreateDriver}
+                onDeleteDriver={handleDeleteDriver}
+                onStartFreshLog={handleStartFreshLog}
                 sourceMode={sourceMode}
                 onSourceModeChange={setSourceMode}
                 activeSampleId={activeSampleId}
@@ -733,17 +765,17 @@ export default function App() {
                 </div>
               </div>
 
-              {/* Row 5: Driver Roster Table + Real-Time Alert Stream */}
+              {/* Row 5: Device Profiles Table + Real-Time Alert Stream */}
               <div className="grid grid-cols-1 xl:grid-cols-12 gap-5">
                 {/* Left: Driver Alertness Table */}
                 <section className="xl:col-span-7 glass-panel rounded-[26px] p-5 overflow-hidden">
                   <div className="flex items-center justify-between gap-3 mb-4">
                     <div>
                       <h3 className="text-sm font-display font-semibold text-white">
-                        Active Fleet Driver Readiness
+                        This Device · Personal Profiles &amp; Readiness
                       </h3>
                       <p className="text-xs text-white/55 mt-0.5">
-                        Click any driver row to switch active monitoring profile
+                        Saved privately in your browser — click a profile to switch to its log
                       </p>
                     </div>
                     <button
@@ -769,7 +801,7 @@ export default function App() {
                         {driverRoster.map((row) => (
                           <tr
                             key={row.driver.id}
-                            onClick={() => setActiveDriverId(row.driver.id)}
+                            onClick={() => handleSelectDriver(row.driver.id)}
                             className={`cursor-pointer transition-colors ${
                               row.isCurrent ? 'bg-white/[0.11]' : 'hover:bg-white/[0.06]'
                             }`}
@@ -817,7 +849,7 @@ export default function App() {
                           Real-Time Alerts &amp; Events
                         </h3>
                         <p className="text-xs text-white/60 mt-0.5">
-                          Updates automatically without acknowledgment prompts
+                          {activeDriver?.name ?? 'Driver'}&apos;s personal feed · updates automatically
                         </p>
                       </div>
                       <button
@@ -825,17 +857,17 @@ export default function App() {
                         onClick={() => setActiveTab('logs')}
                         className="text-xs text-white/80 hover:text-white cursor-pointer whitespace-nowrap"
                       >
-                        View All ({events.length}) →
+                        View All ({activeDriverEvents.length}) →
                       </button>
                     </div>
 
-                    {events.length === 0 ? (
+                    {activeDriverEvents.length === 0 ? (
                       <p className="text-xs text-white/60 py-6 text-center">
-                        Live alerts will stream here automatically when drowsiness or yawn signatures occur.
+                        Your personal log is clean. Live alerts for {activeDriver?.name ?? 'Driver'} will stream here automatically.
                       </p>
                     ) : (
                       <div className="space-y-3">
-                        {events.slice(0, 6).map((ev) => {
+                        {activeDriverEvents.slice(0, 6).map((ev) => {
                           const isCrit = ev.severity === 'critical';
                           const isWarn = ev.severity === 'warning';
                           return (
@@ -892,12 +924,18 @@ export default function App() {
           {activeTab === 'logs' && (
             <UserLogsView
               drivers={drivers}
+              activeDriverId={activeDriverId}
               events={events}
               sessions={sessions}
               loading={loadingLogs}
               initialSearch={globalSearch}
+              onSelectDriver={handleSelectDriver}
+              onRenameDriver={handleRenameDriver}
+              onCreateDriver={handleCreateDriver}
               onDeleteEvent={handleDeleteEvent}
               onClearEvents={handleClearEvents}
+              onStartFreshLog={handleStartFreshLog}
+              onResetDeviceWithNewUser={handleResetDeviceWithNewUser}
             />
           )}
 
